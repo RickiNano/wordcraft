@@ -177,7 +177,7 @@ impl WordForm for ParagraphSortForm {
         Err(word(tl!("The selection changed while this dialog was open. Cancel, select the paragraphs and sort again.")))
     }
 
-    fn keep_on_set(&mut self, before: &Self) -> Result<(), String> {
+    fn keep_on_set(&mut self, before: &Self, _field: &str) -> Result<(), String> {
         self.selection = before.selection.clone();
         self.text = before.text;
         Ok(())
@@ -990,15 +990,22 @@ impl WordForm for BordersForm {
         Err(word(tl!("The selection, or what is selected, changed while this dialog was open. Cancel, select again and reopen Borders and Shading.")))
     }
 
-    fn keep_on_set(&mut self, before: &Self) -> Result<(), String> {
+    fn keep_on_set(&mut self, before: &Self, field: &str) -> Result<(), String> {
         let of_cells = |to: ApplyTo| matches!(to, ApplyTo::Cell | ApplyTo::Table);
         if before.basis.cells.is_none() && (of_cells(self.to) || of_cells(self.fill_to)) {
             return Err("the selection isn't in a table, so there is no cell or table to apply to".to_string());
         }
         self.basis = before.basis.clone();
         self.edits = before.edits.clone();
-        if self.para.setting != before.para.setting {
-            self.edits.pick(self.para.setting, &self.para);
+        match field {
+            // Lines set to just what they were can only mean their setting. With another change beside the same setting,
+            // that change is the edit: a colour set where there are no lines doesn't take those of the next target off.
+            "para" if self.para.setting != before.para.setting || self.para == before.para => self.edits.pick(self.para.setting, &self.para),
+            "fill" => {
+                self.edits.fill = Some(self.fill.clone());
+                self.edits.fill_from.clone_from(&self.fill);
+            }
+            _ => {}
         }
         // A new target takes over its own lines and fill, as when it is picked in the dialog.
         let (to, fill_to) = (self.to, self.fill_to);
@@ -1334,6 +1341,44 @@ mod tests {
         }
         confirm(&mut h, id);
         assert_eq!(cell_lines(h.state()), [[false; 4]; 4]);
+    }
+
+    /// #2428: None and a fill set from outside where the cell has just those are picks all the same, and go to the table.
+    /// A colour set for the cell's lines isn't a pick of None: the table keeps its lines.
+    #[test]
+    fn a_value_set_again_from_outside_goes_to_the_new_target() {
+        for color in [None, Some("C00000")] {
+            let mut app = app_with("");
+            app.run("insert.table", json!({"rows": 2, "cols": 2})).expect("a table is inserted");
+            app.run("table.borders", json!({"applyTo": "cells", "sides": {}})).expect("the caret's cell has no lines");
+            app.run("table.shading", json!({"color": "DDEEFF"})).expect("the caret's cell is shaded");
+            let before = cell_lines(&app);
+            let mut h = harness(app);
+            h.run_steps(2);
+            let id = crate::dialogs::open(h.state_mut(), "borders", &json!({})).expect("the dialog opens");
+            h.run_steps(2);
+            let ctx = h.ctx.clone();
+            let set = |h: &mut egui_kittest::Harness<'static, WordApp>, field: &str, value: Value| {
+                h.state_mut().dialog_host.set_json_field(&ctx, id, field, value).expect("it is a field");
+            };
+            set(&mut h, "to", json!("cell"));
+            set(&mut h, "fillTo", json!("cell"));
+            let fields = h.state().dialog_host.open_dialogs().pop().and_then(|dialog| dialog.fields).expect("the dialog has fields");
+            assert_eq!((&fields["para"]["setting"], &fields["fill"]), (&json!("none"), &json!("DDEEFF")), "what the cell has");
+            let mut para = fields["para"].clone();
+            if let Some(color) = color {
+                para["color"] = json!(color);
+            }
+            set(&mut h, "para", para);
+            set(&mut h, "fill", json!("DDEEFF"));
+            set(&mut h, "to", json!("table"));
+            set(&mut h, "fillTo", json!("table"));
+            confirm(&mut h, id);
+            assert!(h.state().dialog_host.is_empty(), "OK closed the dialog");
+            assert_eq!(cell_lines(h.state()), if color.is_some() { before } else { vec![[false; 4]; 4] }, "{color:?}");
+            let mut cells = the_table(h.state()).rows.iter().flat_map(|r| &r.cells);
+            assert!(cells.all(|c| c.props.shading == Rgb::parse("DDEEFF")), "the whole table has the fill");
+        }
     }
 
     /// #2428: OK changes the table the dialog opened over and no other: an agent can move the selection to another table
