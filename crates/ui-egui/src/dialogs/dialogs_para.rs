@@ -28,8 +28,8 @@ use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use wordcraft_doc::props::{Border, BorderStyle, Borders, Rgb, TabAlign, TabLeader, TabStop};
-use wordcraft_engine::Selection;
 use wordcraft_engine::cmd::table::{self, BlockLines};
+use wordcraft_engine::{CellRange, Selection};
 
 use super::host::{Asks, ChildAnswer, DialogHooks, Keyed, Settle, WordForm, captioned, open_form, open_with};
 use crate::WordApp;
@@ -177,9 +177,10 @@ impl WordForm for ParagraphSortForm {
         Err(word(tl!("The selection changed while this dialog was open. Cancel, select the paragraphs and sort again.")))
     }
 
-    fn keep_on_set(&mut self, before: &Self) {
+    fn keep_on_set(&mut self, before: &Self) -> Result<(), String> {
         self.selection = before.selection.clone();
         self.text = before.text;
+        Ok(())
     }
 
     fn commands(&self) -> Vec<(String, Value)> {
@@ -339,6 +340,7 @@ pub struct LineForm {
     pub sides: [bool; 6],
     /// The lines of [`LineForm::sides`] that only a part of the cells have, or that differ among them. OK leaves them
     /// as they are until the side or a setting is picked.
+    #[serde(default)]
     pub partly: [bool; 6],
 }
 
@@ -682,9 +684,14 @@ impl Edits {
     }
 }
 
-/// What the dialog opened over, which [`BordersForm::commands`] compares with.
+/// What the dialog opened over, which [`BordersForm::commands`] compares with. OK changes nothing else.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Basis {
+    selection: Selection,
+    /// The whole cells selected; a selection with the same ends can be without them.
+    range: Option<CellRange>,
+    /// A stamp of the selected paragraphs ([`text_stamp`]): the same positions can hold others after an edit.
+    text: u64,
     paragraph: Shown,
     /// The selected cells and their table, when the selection is inside one.
     cells: Option<[Shown; 2]>,
@@ -692,6 +699,26 @@ struct Basis {
 }
 
 impl Basis {
+    fn read(app: &WordApp) -> Option<Basis> {
+        let s = &app.session;
+        let rp = s.doc.para_at(&s.sel.focus).map(|p| s.doc.styles.resolve_para(&p.props))?;
+        let hex = |c: Option<Rgb>| c.map(Rgb::hex).unwrap_or_default();
+        let cells = |whole: bool| {
+            let b = table::block_lines(s, whole)?;
+            Some(Shown { lines: LineForm::read_cells(&b), fill: hex(table::block_fill(s, whole)), inside: b.inside })
+        };
+        let mut page = LineForm::read(wordcraft_engine::cmd::page::sect(s).page_borders.as_ref());
+        page.sides[BETWEEN] = false;
+        Some(Basis {
+            selection: s.sel.clone(),
+            range: s.cell_range().cloned(),
+            text: text_stamp(app),
+            paragraph: Shown { lines: LineForm::read(rp.borders.as_ref()), fill: hex(rp.shading), inside: [false; 2] },
+            cells: cells(false).zip(cells(true)).map(|(cell, table)| [cell, table]),
+            page,
+        })
+    }
+
     fn shown(&self, to: ApplyTo) -> &Shown {
         match (to, &self.cells) {
             (ApplyTo::Cell, Some([cell, _])) => cell,
@@ -730,20 +757,7 @@ pub struct BordersForm {
 impl BordersForm {
     pub fn read(app: &WordApp, tab: u8) -> Option<BordersForm> {
         let s = &app.session;
-        let rp = s.doc.para_at(&s.sel.focus).map(|p| s.doc.styles.resolve_para(&p.props))?;
-        let sect = wordcraft_engine::cmd::page::sect(s);
-        let hex = |c: Option<Rgb>| c.map(Rgb::hex).unwrap_or_default();
-        let cells = |whole: bool| {
-            let b = table::block_lines(s, whole)?;
-            Some(Shown { lines: LineForm::read_cells(&b), fill: hex(table::block_fill(s, whole)), inside: b.inside })
-        };
-        let mut page = LineForm::read(sect.page_borders.as_ref());
-        page.sides[BETWEEN] = false;
-        let basis = Basis {
-            paragraph: Shown { lines: LineForm::read(rp.borders.as_ref()), fill: hex(rp.shading), inside: [false; 2] },
-            cells: cells(false).zip(cells(true)).map(|(cell, table)| [cell, table]),
-            page: page.clone(),
-        };
+        let basis = Basis::read(app)?;
         // The dialog opens on what Home's Borders and Shading buttons change.
         let cell_if = |cells: bool| if cells && basis.cells.is_some() { ApplyTo::Cell } else { ApplyTo::Paragraph };
         let to = cell_if(s.cell_range().is_some());
@@ -752,7 +766,7 @@ impl BordersForm {
             tab: tab.min(2),
             para: basis.shown(to).lines.clone(),
             to,
-            page,
+            page: basis.page.clone(),
             whole_doc: true,
             fill: basis.shown(fill_to).fill.clone(),
             fill_to,
@@ -967,7 +981,20 @@ impl WordForm for BordersForm {
         true
     }
 
-    fn keep_on_set(&mut self, before: &Self) {
+    /// An agent can move the selection behind the dialog, or change what is selected, and the commands work on what is
+    /// selected when they run.
+    fn check(&self, app: &WordApp) -> Result<(), Label> {
+        if Basis::read(app).as_ref() == Some(&*self.basis) {
+            return Ok(());
+        }
+        Err(word(tl!("The selection, or what is selected, changed while this dialog was open. Cancel, select again and reopen Borders and Shading.")))
+    }
+
+    fn keep_on_set(&mut self, before: &Self) -> Result<(), String> {
+        let of_cells = |to: ApplyTo| matches!(to, ApplyTo::Cell | ApplyTo::Table);
+        if before.basis.cells.is_none() && (of_cells(self.to) || of_cells(self.fill_to)) {
+            return Err("the selection isn't in a table, so there is no cell or table to apply to".to_string());
+        }
         self.basis = before.basis.clone();
         self.edits = before.edits.clone();
         if self.para.setting != before.para.setting {
@@ -978,6 +1005,7 @@ impl WordForm for BordersForm {
         (self.to, self.fill_to) = (before.to, before.fill_to);
         self.set_to(to);
         self.set_fill_to(fill_to);
+        Ok(())
     }
 
     fn commands(&self) -> Vec<(String, Value)> {
@@ -1299,12 +1327,72 @@ mod tests {
         let mut h = open_in_table("borders", 2, &[]);
         let id = h.state().dialog_host.open_dialogs().pop().expect("the dialog is open").id;
         let ctx = h.ctx.clone();
-        let none = serde_json::to_value(LineForm { style: BorderStyle::Single, width: 0.5, ..LineForm::default() }).expect("the lines are JSON");
+        // Without `partly`, which a script need not know of.
+        let none = json!({"setting": "none", "style": "single", "color": "", "width": 0.5, "sides": [false, false, false, false, false, false]});
         for (field, value) in [("to", json!("cell")), ("para", none), ("to", json!("table"))] {
             h.state_mut().dialog_host.set_json_field(&ctx, id, field, value).expect("it is a field");
         }
         confirm(&mut h, id);
         assert_eq!(cell_lines(h.state()), [[false; 4]; 4]);
+    }
+
+    /// #2428: OK changes the table the dialog opened over and no other: an agent can move the selection to another table
+    /// behind it, or change the lines the dialog shows.
+    #[test]
+    fn borders_change_only_the_table_the_dialog_opened_over() {
+        let mut app = app_with("");
+        app.run("insert.table", json!({"rows": 2, "cols": 2})).expect("a table is inserted");
+        let first = app.session.sel.clone();
+        let end = app.session.doc.end_of(wordcraft_doc::StoryRef::Body);
+        app.session.set_selection(Selection::caret(end));
+        app.run("insert.table", json!({"rows": 2, "cols": 2})).expect("a second table is inserted");
+        let second = app.session.sel.clone();
+        assert_ne!(first.focus.path.cell().map(|c| c.0), second.focus.path.cell().map(|c| c.0), "the carets are in two tables");
+        app.session.set_selection(first.clone());
+        let mut h = harness(app);
+        h.run_steps(2);
+        let id = crate::dialogs::open(h.state_mut(), "borders", &json!({})).expect("the dialog opens");
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        for (field, value) in [("to", json!("table")), ("fillTo", json!("table")), ("fill", json!("DDEEFF"))] {
+            h.state_mut().dialog_host.set_json_field(&ctx, id, field, value).expect("it is a field");
+        }
+        let fills = |h: &egui_kittest::Harness<'static, WordApp>| -> Vec<bool> {
+            let tables = h.state().session.doc.body.iter().filter_map(|b| b.as_table());
+            tables.map(|t| t.rows.iter().flat_map(|r| &r.cells).all(|c| c.props.shading == Rgb::parse("DDEEFF"))).collect()
+        };
+
+        let before = h.state().session.doc.body.clone();
+        h.state_mut().session.set_selection(second);
+        confirm(&mut h, id);
+        assert_eq!(h.state().session.doc.body, before, "neither table changes");
+        assert!(!h.state().dialog_host.is_empty(), "the dialog stays open");
+
+        h.state_mut().session.set_selection(first);
+        h.state_mut().run("table.borders", json!({"kind": "none"})).expect("an agent takes the first table's lines off");
+        confirm(&mut h, id);
+        assert_eq!(fills(&h), [false, false], "the dialog shows lines that the table no longer has");
+
+        h.state_mut().run("edit.undo", json!({})).expect("the lines are back");
+        confirm(&mut h, id);
+        assert_eq!(fills(&h), [true, false]);
+        assert!(h.state().dialog_host.is_empty(), "OK closed the dialog");
+    }
+
+    /// #2428: outside a table an agent can't choose Cell or Table, which the dialog doesn't offer there either.
+    #[test]
+    fn cell_and_table_are_refused_outside_a_table() {
+        let mut h = harness(app_with("No table here"));
+        let id = crate::dialogs::open(h.state_mut(), "borders", &json!({})).expect("the dialog opens");
+        h.run_steps(2);
+        let ctx = h.ctx.clone();
+        let fields = |h: &egui_kittest::Harness<'static, WordApp>| h.state().dialog_host.open_dialogs().pop().and_then(|dialog| dialog.fields);
+        let before = fields(&h);
+        for (field, value) in [("to", "cell"), ("to", "table"), ("fillTo", "cell"), ("fillTo", "table")] {
+            let set = h.state_mut().dialog_host.set_json_field(&ctx, id, field, json!(value));
+            assert!(set.is_err(), "{field}: {value}");
+        }
+        assert_eq!(fields(&h), before);
     }
 
     /// #2428: a caret in a cell opens Shading on Cell, as Home's button shades it, and Table shades every cell.

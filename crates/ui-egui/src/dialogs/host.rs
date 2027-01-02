@@ -267,9 +267,10 @@ pub(crate) trait WordForm: Clone + Default + PartialEq + Serialize + Deserialize
         self.prepare(app);
     }
     /// Takes from `before` the `#[serde(skip)]` fields that [`prepare`](Self::prepare) does not fill: a field set from
-    /// outside rebuilds the form from its JSON, which loses them.
-    fn keep_on_set(&mut self, before: &Self) {
+    /// outside rebuilds the form from its JSON, which loses them. An `Err` refuses the field: the form stays `before`.
+    fn keep_on_set(&mut self, before: &Self) -> Result<(), String> {
         let _ = before;
+        Ok(())
     }
     /// Writes app state the body edits in place back to the app; runs after every pass and on the confirmed form in
     /// the pass the dialog finishes.
@@ -434,7 +435,7 @@ impl<F: WordForm> StackDialog for FormHost<F> {
         }
         map.insert(field.to_string(), value);
         let mut form: F = serde_json::from_value(fields).map_err(|e| e.to_string())?;
-        form.keep_on_set(&self.form);
+        form.keep_on_set(&self.form)?;
         self.form = form;
         Ok(())
     }

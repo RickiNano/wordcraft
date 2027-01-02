@@ -309,6 +309,9 @@ pub(super) fn fix_caret(s: &mut Session, tp: &Path, r: usize, c: usize) -> CmdRe
 pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
     let whole = applies_to_table(v)?;
     if let Some(sides) = v.get("sides") {
+        if let Some(k) = ["kind", "width", "color"].into_iter().find(|k| v.get(*k).is_some()) {
+            return Err(CmdError::Params(format!("`{k}` doesn't go with `sides`: each side has its own style, width and color")));
+        }
         return super::sides::set(s, sides, whole.unwrap_or(false));
     }
     if whole == Some(false) {
